@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""向游戏模式注入一个按键（通过 /dev/uinput 虚拟键盘）。
+
+用法: sunshine-send-key <键名或键码> [键名或键码 ...]
+例如: sunshine-send-key enter
+      sunshine-send-key enter 1.5 enter      # 支持 "延时秒数" 形式
+
+为什么不用 xdotool: 游戏模式下 Steam 大屏是 Wayland 表面，X 事件到不了它；
+而 gamescope 从 evdev 收键，所以这里创建一个 uinput 虚拟键盘，效果等同于真实键盘。
+
+权限: 用户需在 input 组且 /dev/uinput 为 root:input 0660（lg 上满足，无需 sudo）。
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import struct
+import sys
+import time
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+SYN_REPORT = 0
+
+# 常用键（evdev code）
+KEYS = {
+    "enter": 28, "return": 28, "a": 30, "b": 48, "x": 45, "y": 21,
+    "space": 57, "escape": 1, "esc": 1, "up": 103, "down": 108,
+    "left": 105, "right": 106, "tab": 15, "backspace": 14,
+}
+
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+
+
+def emit(fd: int, ev_type: int, code: int, value: int) -> None:
+    # struct input_event: timeval(tv_sec, tv_usec as long/long) + u16 type + u16 code + s32 value
+    os.write(fd, struct.pack("qqHHi", 0, 0, ev_type, code, value))
+
+
+def make_device() -> int:
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    for code in set(KEYS.values()):
+        fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+    setup = struct.pack(
+        "HHHH80sI",
+        0x03,  # BUS_USB
+        0x1D6B,  # vendor: Linux Foundation
+        0x0001,
+        1,
+        b"sunshine-send-key",
+        0,
+    )
+    try:
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    except OSError:
+        pass  # 老内核没有 UI_DEV_SETUP，用默认设备名即可
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    time.sleep(0.15)  # 等 udev/合成器把设备挂上
+    return fd
+
+
+def tap(fd: int, code: int) -> None:
+    emit(fd, EV_KEY, code, 1)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.06)
+    emit(fd, EV_KEY, code, 0)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.06)
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+
+    plan: list[object] = []
+    pending_sleep = 0.0
+    for tok in argv:
+        low = tok.lower()
+        if low in KEYS:
+            if pending_sleep:
+                plan.append(pending_sleep)
+                pending_sleep = 0.0
+            plan.append(KEYS[low])
+        else:
+            try:
+                num = float(tok)
+            except ValueError:
+                print(f"未知键: {tok}", file=sys.stderr)
+                return 2
+            # 纯数字默认当延时，但若形如 28 且不是小数、且没有其它键，也允许当键码
+            if tok.isdigit() and int(tok) in set(KEYS.values()) and not plan:
+                plan.append(int(tok))
+            else:
+                pending_sleep = num
+
+    fd = make_device()
+    try:
+        for step in plan:
+            if isinstance(step, float):
+                time.sleep(step)
+            else:
+                tap(fd, step)
+        time.sleep(0.1)
+    finally:
+        try:
+            fcntl.ioctl(fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

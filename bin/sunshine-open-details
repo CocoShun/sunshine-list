@@ -1,0 +1,50 @@
+#!/bin/bash
+# 把 Steam 大屏导航到指定游戏详情页，并在页面就绪后自动按回车（= 按 A 开始游戏）。
+#
+# 用法: sunshine-open-details <unsigned appid>
+#
+# 为什么这么绕：
+#   - 非 Steam 快捷方式无法用 steam://rungameid 启动（Unknown GameID type），也不能绕过
+#     Steam 直启（游戏模式下 gamescope 不显示外部窗口），只能让大屏落到详情页再"按 A"。
+#   - 回车由独立的 systemd 定时器补发：Sunshine 在应用进程退出后会回收它的子进程，
+#     普通 sleep && 注入会被杀掉，定时器跑在独立 cgroup 里不受影响。
+set -u
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DISPLAY="${DISPLAY:-:0}"
+
+appid="${1:?用法: sunshine-open-details <unsigned appid>}"
+delay="${SUNSHINE_OPEN_DELAY:-3}"
+self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+confirm="${self_dir}/sunshine-auto-confirm"
+[ -x "$confirm" ] || confirm="${HOME}/.local/bin/sunshine-auto-confirm"
+
+# 自动按 A 的开关（sunshine-game-sync --auto-confirm off 会写这个文件）
+auto_conf="on"
+cfg="${HOME}/.config/sunshine-game-sync/auto-confirm"
+if [ -r "$cfg" ] && [ "$(tr -d '[:space:]' <"$cfg")" = "off" ]; then
+    auto_conf="off"
+fi
+
+# 记录每次被调用，便于排查"同一连接里启动两次"
+echo "$(date +%H:%M:%S.%3N) invoke appid=${appid} delay=${delay} auto_confirm=${auto_conf} pid=$$ ppid=${PPID}" >>/tmp/sunshine-open-details.log
+
+setsid -f /usr/bin/steam "steam://nav/games/details/${appid}" >/dev/null 2>&1
+
+if [ "$auto_conf" = "off" ]; then
+    # 用户关掉了自动按 A：只把画面停在详情页，剩下的交给玩家自己按
+    exit 0
+fi
+
+# AccuracySec 默认可能带来数秒抖动，压到 100ms 让 A 键准时按下
+# auto-confirm 需要 X（xprop 请求 gamescope 截图确认详情页），显式把环境传进临时单元
+if systemd-run --user --quiet --collect --on-active="${delay}s" \
+        --timer-property=AccuracySec=100ms \
+        --setenv="DISPLAY=${DISPLAY}" --setenv="XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" \
+        "${confirm}" "${appid}" >/dev/null 2>&1; then
+    exit 0
+fi
+
+# 兜底：没有 systemd 会话总线时用游离进程（有可能被回收）
+setsid -f bash -c "sleep ${delay}; \"${confirm}\" ${appid}" >/dev/null 2>&1
+exit 0

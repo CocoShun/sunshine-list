@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""向游戏模式注入一个手柄按键（虚拟 Xbox 360 手柄）。
+
+用法: sunshine-send-pad <按钮> [按钮 ...] [延时秒数 ...]
+按钮: a b x y start select guide lb rb dup ddown dleft dright
+
+游戏模式下 Steam 大屏对键盘 Enter 不敏感（Enter 常被吃掉或只移动焦点），
+用虚拟手柄按 A 才等价于玩家在 Steam Deck 上按 A。
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import struct
+import sys
+import time
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_ABS = 0x03
+SYN_REPORT = 0
+
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x401C5504
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_ABSBIT = 0x40045567
+
+BTN = {
+    "a": 304, "b": 305, "x": 307, "y": 308,
+    "lb": 310, "rb": 311, "select": 314, "back": 314,
+    "start": 315, "guide": 316,
+}
+HAT = {"dup": (0, 1), "ddown": (0, -1), "dleft": (-1, 0), "dright": (1, 0)}
+ABS_HAT0X, ABS_HAT0Y = 0x10, 0x11
+
+
+def emit(fd: int, ev_type: int, code: int, value: int) -> None:
+    os.write(fd, struct.pack("qqHHi", 0, 0, ev_type, code, value))
+
+
+def abs_setup(fd: int, code: int, lo: int, hi: int, fuzz: int = 0, flat: int = 0) -> None:
+    fcntl.ioctl(fd, UI_SET_ABSBIT, code)
+    # struct uinput_abs_setup { __u16 code; struct input_absinfo absinfo; } —— 28 字节（含对齐）
+    fcntl.ioctl(fd, UI_ABS_SETUP, struct.pack("H2x6i", code, 0, lo, hi, fuzz, flat, 0))
+
+
+def make_device() -> int:
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_ABS)
+    for code in BTN.values():
+        fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+    abs_setup(fd, 0x00, -32768, 32767, 16, 128)   # ABS_X
+    abs_setup(fd, 0x01, -32768, 32767, 16, 128)   # ABS_Y
+    abs_setup(fd, ABS_HAT0X, -1, 1)
+    abs_setup(fd, ABS_HAT0Y, -1, 1)
+    setup = struct.pack("HHHH80sI", 0x03, 0x045E, 0x028E, 0x0110, b"Microsoft X-Box 360 pad", 0)
+    try:
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    except OSError:
+        pass
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    time.sleep(0.4)
+    return fd
+
+
+def press(fd: int, code: int) -> None:
+    emit(fd, EV_KEY, code, 1)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.12)
+    emit(fd, EV_KEY, code, 0)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.12)
+
+
+def hat(fd: int, dx: int, dy: int) -> None:
+    emit(fd, EV_ABS, ABS_HAT0X, dx)
+    emit(fd, EV_ABS, ABS_HAT0Y, dy)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.15)
+    emit(fd, EV_ABS, ABS_HAT0X, 0)
+    emit(fd, EV_ABS, ABS_HAT0Y, 0)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    time.sleep(0.15)
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    plan: list[object] = []
+    for tok in argv:
+        low = tok.lower()
+        if low in BTN:
+            plan.append(("btn", BTN[low]))
+        elif low in HAT:
+            plan.append(("hat", HAT[low]))
+        else:
+            try:
+                plan.append(("sleep", float(tok)))
+            except ValueError:
+                print(f"未知按钮: {tok}", file=sys.stderr)
+                return 2
+    fd = make_device()
+    try:
+        for kind, val in plan:
+            if kind == "sleep":
+                time.sleep(val)
+            elif kind == "btn":
+                press(fd, val)
+            else:
+                hat(fd, *val)
+        time.sleep(0.2)
+    finally:
+        try:
+            fcntl.ioctl(fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

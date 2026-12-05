@@ -1,0 +1,12 @@
+# 临时/调试产物
+.scratch/
+pastes/
+__pycache__/
+*.pyc
+
+# 本机凭据与截图
+.known_hosts
+diag-*.png
+
+# 上游参考实现（非本项目管理，仅作阅读）
+process.cpp

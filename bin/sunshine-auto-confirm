@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""在 Steam 大屏停在目标游戏详情页之后按"手柄 A"，直到 Steam 真的启动该 AppID。
+
+用法: sunshine-auto-confirm <unsigned appid>
+
+为什么这么绕（都是实测踩出来的）：
+  1. 游戏模式下 Steam 大屏收不到注入的键盘事件（KEY_ENTER 能进 libinput 但 UI 无反应），
+     所以只能注入虚拟手柄的 BTN_SOUTH（= 玩家按 A）。
+  2. 大屏不一定已经停在详情页：会话刚建立时 steam://nav/... 偶尔被忽略，此时按 A 会命中
+     首页默认聚焦的"上次游玩"磁贴，启动完全不相干的游戏。而且**已经停在详情页时再 nav
+     同一页是空操作**，焦点可能停在别处（比如页面被滚到下半部分）。所以每次都先 nav 到
+     首页、再 nav 到详情页，靠这次真正的页面切换把焦点重置回 Play。
+  3. 连按 A 会出事：A 在启动中/运行中界面上等于 Stop，会把刚起来的游戏顶掉再拉一次。
+     因此看到 GameAction 就立刻停，最多补按一次。
+"""
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("HOME") or f"/home/{os.getlogin()}")
+LOG = HOME / ".local/share/Steam/logs/console_log.txt"
+TRACE = Path("/tmp/sunshine-auto-confirm.log")
+SHOT = Path("/tmp/gamescope.png")
+BIN = Path(__file__).resolve().parent
+PAD = BIN / "sunshine-send-pad"
+
+# 唤醒用 1px 鼠标移动：Steam 待机展示画面下任何输入都能唤醒，而鼠标移动不会改变焦点、
+# 也不会像方向键那样把详情页滚下去。
+WAKE_CMD = ["/usr/bin/xdotool", "mousemove_relative", "--", "1", "0"]
+
+
+def trace(msg: str) -> None:
+    try:
+        with TRACE.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def log_size() -> int:
+    try:
+        return LOG.stat().st_size
+    except OSError:
+        return 0
+
+
+def new_actions(base: int) -> list[str]:
+    """取 base 之后新出现的 GameAction AppID 列表（按出现顺序）。"""
+    try:
+        with LOG.open("rb") as fh:
+            fh.seek(base)
+            data = fh.read()
+    except OSError:
+        return []
+    found = []
+    for line in data.decode("utf-8", "ignore").splitlines():
+        marker = "GameAction [AppID "
+        if marker in line:
+            rest = line.split(marker, 1)[1]
+            found.append(rest.split(",", 1)[0])
+    return found
+
+
+def press_a() -> bool:
+    try:
+        rc = subprocess.run([str(PAD), "a"], timeout=10,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        return rc == 0
+    except Exception:
+        return False
+
+
+def send_nav(url: str) -> None:
+    env = dict(os.environ,
+               DISPLAY=os.environ.get("DISPLAY", ":0"),
+               XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    try:
+        subprocess.Popen(["/usr/bin/steam", url],
+                         env=env, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as exc:  # noqa: BLE001
+        trace(f"nav failed: {exc}")
+
+
+def wait_evidence(base: int, appid: str, seconds: float) -> str:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        actions = new_actions(base)
+        if actions:
+            return "target" if appid in actions else f"other:{actions[0]}"
+        time.sleep(0.5)
+    return "none"
+
+
+def wake() -> None:
+    """把可能处于待机展示画面的 Steam UI 弄醒；只管唤醒，不改变焦点。"""
+    try:
+        subprocess.run(WAKE_CMD, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    if flags:
+        sys.stderr.write("提示: 忽略了不认识的参数 %s\n" % " ".join(sorted(flags)))
+    if not args:
+        sys.stderr.write("用法: sunshine-auto-confirm <unsigned appid>\n")
+        return 2
+    appid = args[0]
+
+    base = log_size()
+    presses = 0
+    trace(f"start appid={appid}")
+
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        actions = new_actions(base)
+        if appid in actions:
+            trace("started")
+            return 0
+        if actions:
+            trace(f"another app got launched ({actions[0]}), abort")
+            return 1
+
+        if presses >= 3:
+            trace("already pressed 3 times, waiting for evidence")
+            time.sleep(1.0)
+            continue
+
+        # 关键：直接 nav 到详情页时，若已经在同一页上，Steam 视为无操作——焦点和滚动
+        # 位置都停在原处，按 A 什么都不会发生（实测）。所以先回首页，再进详情页，
+        # 这次真正的页面切换会把焦点重置到 Play。
+        wake()
+        send_nav("steam://nav/home")
+        time.sleep(1.5)
+        send_nav(f"steam://nav/games/details/{appid}")
+        time.sleep(1.8)
+
+        presses += 1
+        if not press_a():
+            trace(f"press {presses} failed")
+            time.sleep(1.0)
+            continue
+        trace(f"press {presses} sent A")
+        result = wait_evidence(base, appid, 8.0)
+        if result == "target":
+            trace(f"started after press {presses}")
+            return 0
+        if result.startswith("other:"):
+            trace(f"press {presses} hit another app ({result[6:]}), abort")
+            return 1
+        trace(f"press {presses} no evidence")
+
+    trace("timeout")
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

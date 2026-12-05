@@ -1,0 +1,1937 @@
+#!/usr/bin/env python3
+"""sunshine-game-sync
+
+把「已安装」的游戏同步到 Sunshine 的应用列表，并给每个游戏生成 600x900 的封面。
+
+支持三个来源：
+  * Steam 库          —— steamapps/appmanifest_*.acf（StateFlags 含 4 且 SizeOnDisk>0）
+  * Unifideck 第三方  —— shortcuts.vdf（Exe=unifideck-launcher 且 tags 中没有 "Not Installed"）
+  * RomM (romm-tender)—— romm_sync.db 的 rom_installs（ROM 文件存在且 launchable=1）
+
+用法：
+  sunshine-game-sync --dry-run        只打印同步计划，不写任何东西
+  sunshine-game-sync --once           执行一次同步
+  sunshine-game-sync --watch          常驻守护（inotify + 定时兜底）
+  sunshine-game-sync --remove-all     删除本脚本创建的全部条目
+  sunshine-game-sync --remove-all --purge   连 state/art/secret 一起删
+  sunshine-game-sync --uninstall      卸载：停服务、删服务单元与程序文件
+  sunshine-game-sync --uninstall --purge    卸载并删除配置和数据
+  sunshine-game-sync --status         查看当前状态
+  sunshine-game-sync passwd           更新 API 密码
+
+所有写操作都走 Sunshine 的 REST API（POST /api/apps、DELETE /api/apps/<i>），
+本脚本从不直接改写 apps.json。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+try:
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+except ImportError:  # pragma: no cover
+    sys.stderr.write("需要 Pillow：python3 -m pip install --user pillow\n")
+    raise SystemExit(2)
+
+HOME = Path(os.path.expanduser("~"))
+CFG_DIR = Path(os.environ.get("SGS_CONFIG_DIR") or (HOME / ".config/sunshine-game-sync"))
+DATA_DIR = Path(os.environ.get("SGS_DATA_DIR") or (HOME / ".local/share/sunshine-game-sync"))
+CONFIG_FILE = CFG_DIR / "config.json"
+# 非 Steam 条目"导航到详情页后自动按 A"的开关。文件内容是 on / off，缺省视为 on。
+AUTO_CONFIRM_FILE = CFG_DIR / "auto-confirm"
+SECRET_FILE = CFG_DIR / "secret.json"
+STATE_FILE = DATA_DIR / "state.json"
+ART_DIR = DATA_DIR / "art"
+BACKUP_DIR = DATA_DIR / "backups"
+
+STEAM_DIR = Path(os.environ.get("SGS_STEAM_DIR") or (HOME / ".local/share/Steam"))
+SUNSHINE_DIR = Path(os.environ.get("SGS_SUNSHINE_DIR") or (HOME / ".config/sunshine"))
+UNIFIDECK_DATA = Path(os.environ.get("SGS_UNIFIDECK_DATA") or (HOME / ".local/share/unifideck"))
+# romm-tender 0.4x 起把数据目录从 ~/homebrew/data/romm-tender 搬到了
+# ~/.local/share/romm-tender（旧目录会留着但不再更新）。这里取"最近写过的那个"。
+ROMM_DATA_CANDIDATES = [
+    HOME / ".local/share/romm-tender",
+    HOME / "homebrew/data/romm-tender",
+]
+ROMM_DATA = Path(os.environ.get("SGS_ROMM_DATA") or ROMM_DATA_CANDIDATES[0])
+
+
+def romm_data_dir() -> Path | None:
+    """返回当前真正在用的 romm-tender 数据目录（按 romm_sync.db 的修改时间挑最新的）。"""
+    env = os.environ.get("SGS_ROMM_DATA")
+    if env:
+        p = Path(env)
+        return p if (p / "romm_sync.db").exists() else None
+    best, best_mtime = None, -1.0
+    for cand in ROMM_DATA_CANDIDATES:
+        db = cand / "romm_sync.db"
+        try:
+            mtime = db.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > best_mtime:
+            best, best_mtime = cand, mtime
+    return best
+
+STATE_VERSION = 1
+
+DEFAULT_CONFIG = {
+    "api": {
+        "base_url": "https://127.0.0.1:47891",
+        "timeout": 15,
+    },
+    "sources": {
+        "steam": {
+            "enabled": True,
+            # 已确认的 Steam 工具/运行时，永远不收
+            "exclude_appids": [
+                228980,   # Steamworks Common Redistributables
+                1070560,  # Steam Linux Runtime 1.0 (scout)
+                1391110,  # Steam Linux Runtime 2.0 (soldier)
+                1628350,  # Steam Linux Runtime 3.0 (sniper)
+                2180100,  # Proton Hotfix
+                1493710,  # Proton Experimental
+                1247290,  # Steamworks Common Redistributables (alt)
+                1161040,  # Proton 5/6 era helper
+                1580130,  # Steam Linux Runtime 4.0
+            ],
+            "exclude_name_regex": r"^(Proton\b|Steam Linux Runtime|Steamworks Common Redistributables|SteamVR|Steam Link|Steam Deck)",
+            "include_appids": [],
+        },
+        "unifideck": {
+            "enabled": True,
+            # 商店客户端/登录器不是游戏
+            "exclude_name_regex": r"^(Battle\.net|Ubisoft Connect|Epic Games Store|GOG Galaxy|EA app|EA App|Amazon Games|Xbox)$",
+        },
+        "romm": {"enabled": True},
+        "manual": {
+            "enabled": True,
+            # 手动添加的快捷方式里，这些是启动器/模拟器/系统项，不是游戏
+            "deny_name_regex": r"^(Google Chrome|Heroic Games Launcher|ProtonPlus|RetroDECK|Ryujinx|rpcs3|shadPS4.*|kytyPS5|launcher|Nested Desktop|wiliwili)$",
+            # 想让被规则挡掉的条目也进来，就写上名字正则
+            "include_name_regex": "",
+            # 精确纳入的名字（忽略大小写），由 install.sh --add 写入，优先级与上面的正则相同
+            "include_names": [],
+        },
+    },
+    # 全局排除：命中任意一条就不会出现在 Sunshine 里（已存在的会被移除）
+    "exclude": {"names": [], "name_regex": [], "appids": [], "keys": []},
+    "art": {
+        "width": 600,
+        "height": 900,
+        "blur_radius": 40,
+        "background_brightness": 0.85,
+        "allow_download": True,
+    },
+    "watch": {
+        "debounce_seconds": 4,
+        "poll_seconds": 300,
+        # 正在串流时不要改应用列表：Sunshine 的 saveApp/deleteApp 都会 proc::refresh()，
+        # 而 refresh 会终止当前会话（表现为客户端瞬间断流）。改成等串流结束再应用。
+        "defer_while_streaming": True,
+        "stream_retry_seconds": 5,
+    },
+    "naming": {
+        "prefix": "",
+    },
+}
+
+
+# --------------------------------------------------------------------------- #
+# 小工具
+# --------------------------------------------------------------------------- #
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.exists():
+        try:
+            cfg = deep_merge(cfg, json.loads(CONFIG_FILE.read_text("utf-8")))
+        except Exception as exc:  # noqa: BLE001
+            log(f"配置解析失败（用默认值）：{exc}")
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    tmp.replace(CONFIG_FILE)
+
+
+def load_secret() -> dict:
+    if not SECRET_FILE.exists():
+        raise SystemExit(
+            f"缺少 {SECRET_FILE}，内容应为 {{\"username\": \"...\", \"password\": \"...\"}}"
+        )
+    return json.loads(SECRET_FILE.read_text("utf-8"))
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            st = json.loads(STATE_FILE.read_text("utf-8"))
+        except Exception:  # noqa: BLE001
+            st = {}
+        if st.get("version") == STATE_VERSION and isinstance(st.get("apps"), dict):
+            return st
+    return {"version": STATE_VERSION, "apps": {}, "last_sync": None}
+
+
+def save_state(state: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    state["version"] = STATE_VERSION
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def sha1_text(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def sha1_file(path: Path) -> str:
+    h = hashlib.sha1()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fmt_size(n: int) -> str:
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024:
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}P"
+
+
+# --------------------------------------------------------------------------- #
+# Valve VDF：文本格式（.acf / libraryfolders.vdf）与二进制格式（shortcuts.vdf）
+# --------------------------------------------------------------------------- #
+_TOKEN_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+
+
+def parse_text_vdf(text: str) -> dict:
+    tokens = _TOKEN_RE.findall(text)
+    root: dict = {}
+    stack: list[dict] = [root]
+    pending_key: str | None = None
+    for string_val, brace in tokens:
+        if brace == "{":
+            child: dict = {}
+            if pending_key is not None:
+                stack[-1][pending_key] = child
+                pending_key = None
+            stack.append(child)
+        elif brace == "}":
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            val = string_val.replace('\\"', '"').replace("\\\\", "\\")
+            if pending_key is None:
+                pending_key = val
+            else:
+                stack[-1][pending_key] = val
+                pending_key = None
+    return root
+
+
+def _read_cstr(buf: bytes, i: int) -> tuple[str, int]:
+    j = buf.index(b"\x00", i)
+    return buf[i:j].decode("utf-8", "surrogateescape"), j + 1
+
+
+def parse_binary_vdf(buf: bytes) -> dict:
+    def parse_map(i: int) -> tuple[dict, int]:
+        out: dict = {}
+        while i < len(buf):
+            typ = buf[i]
+            i += 1
+            if typ == 0x08:  # end of map
+                return out, i
+            if typ == 0x0B:  # end of a nested map marker, skip
+                continue
+            key, i = _read_cstr(buf, i)
+            if typ == 0x00:
+                val, i = parse_map(i)
+                out[key] = val
+            elif typ == 0x01:
+                val, i = _read_cstr(buf, i)
+                out[key] = val
+            elif typ == 0x02:
+                out[key] = struct.unpack_from("<i", buf, i)[0]
+                i += 4
+            elif typ == 0x03:
+                out[key] = struct.unpack_from("<f", buf, i)[0]
+                i += 4
+            elif typ == 0x04:
+                out[key] = ("ptr", struct.unpack_from("<I", buf, i)[0])
+                i += 4
+            elif typ == 0x07:
+                out[key] = struct.unpack_from("<Q", buf, i)[0]
+                i += 8
+            elif typ == 0x0A:
+                out[key] = struct.unpack_from("<q", buf, i)[0]
+                i += 8
+            else:  # 未知类型，放弃剩余内容
+                return out, len(buf)
+        return out, i
+
+    root, _ = parse_map(0)
+    return root
+
+
+def unsigned32(value: int) -> int:
+    return value & 0xFFFFFFFF
+
+
+def steam_user_id() -> str:
+    userdata = STEAM_DIR / "userdata"
+    if not userdata.is_dir():
+        return ""
+    candidates = []
+    for entry in userdata.iterdir():
+        if entry.is_dir() and entry.name.isdigit():
+            shortcuts = entry / "config/shortcuts.vdf"
+            candidates.append((shortcuts.stat().st_mtime if shortcuts.exists() else 0, entry.name))
+    if not candidates:
+        return ""
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+# --------------------------------------------------------------------------- #
+# 数据模型
+# --------------------------------------------------------------------------- #
+BIN_DIR = HOME / ".local/bin"
+# 直启包装器：保留文件但当前条目不使用（游戏模式下外部窗口不会被 gamescope 显示）
+LAUNCH_WRAPPER = str(BIN_DIR / "sunshine-game-launch")
+# 导航到游戏详情页并自动按手柄 A（非 Steam 快捷方式的唯一可行启动路径）
+OPEN_DETAILS_WRAPPER = str(BIN_DIR / "sunshine-open-details")
+
+# --uninstall 时要删除的可执行文件；与 install.sh 的 BIN_FILES 保持一致
+INSTALLED_BINS = (
+    "sunshine-game-sync",
+    "sunshine-open-details",
+    "sunshine-auto-confirm",
+    "sunshine-send-pad",
+    "sunshine-send-key",
+    "sunshine-game-launch",
+)
+# 由 install.sh 注册的 systemd 用户服务
+UNIT_FILE = HOME / ".config/systemd/user/sunshine-game-sync.service"
+WANTS_FILE = (HOME / ".config/systemd/user/graphical-session.target.wants"
+              / "sunshine-game-sync.service")
+
+
+@dataclass
+class Game:
+    key: str            # steam:1091500 / unifideck:epic:<id> / romm:8342
+    name: str
+    source: str         # steam / unifideck / romm / manual
+    launch_id: int      # 快捷方式 appid（无符号 32 位）
+    detail: str = ""    # 附加说明（路径、平台等）
+    extra: dict = field(default_factory=dict)
+    # 启动方式：steam = steam://rungameid，其余 = 直启（unifideck/romm/proton/fgmod/native）
+    kind: str = "steam"
+    exe: str = ""
+    args: list[str] = field(default_factory=list)
+
+    @property
+    def cmd(self) -> str:
+        # 真 Steam 游戏：`steam steam://rungameid/<appid>` 能直接拉起。
+        #
+        # 非 Steam 快捷方式（unifideck / RomM / 手动添加）：两条路都被 Steam 堵死——
+        #   1) rungameid 无法解析这类 appid（console_log.txt: "steamid.cpp (696) :
+        #      Unknown GameID type"，所有快捷方式 appid 都带 bit31）；
+        #   2) 绕过 Steam 直启进程能起来、窗口也建了，但游戏模式下 gamescope 只显示
+        #      Steam 客户端自己放行的画面，外部窗口永远被大屏盖住（实测设置
+        #      GAMESCOPECTRL_BASELAYER_* / STEAM_GAME 属性均无效）。
+        # 所以改成把大屏导航到该游戏详情页：Play 按钮默认高亮，用户按一下 A 即可开始，
+        # 画面正常且由 Steam 自己启动。
+        if self.kind in ("", "steam"):
+            return f"steam steam://rungameid/{self.launch_id}"
+        return f"{OPEN_DETAILS_WRAPPER} {self.launch_id}"
+
+
+# --------------------------------------------------------------------------- #
+# 来源 1：Steam 库
+# --------------------------------------------------------------------------- #
+def steam_library_paths() -> list[Path]:
+    paths: list[Path] = [STEAM_DIR]
+    for vdf in (STEAM_DIR / "steamapps/libraryfolders.vdf", STEAM_DIR / "config/libraryfolders.vdf"):
+        if not vdf.exists():
+            continue
+        try:
+            data = parse_text_vdf(vdf.read_text("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            continue
+        libs = data.get("libraryfolders") or data.get("LibraryFolders") or {}
+        for _key, entry in libs.items():
+            if isinstance(entry, dict):
+                path = entry.get("path")
+                if path:
+                    paths.append(Path(path))
+            elif isinstance(entry, str) and entry.startswith("/"):
+                paths.append(Path(entry))
+    seen, out = set(), []
+    for p in paths:
+        rp = p.resolve()
+        if rp not in seen and rp.is_dir():
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def scan_steam(cfg: dict) -> list[Game]:
+    scfg = cfg["sources"]["steam"]
+    if not scfg.get("enabled", True):
+        return []
+    exclude_ids = set(int(x) for x in scfg.get("exclude_appids", []))
+    include_ids = set(int(x) for x in scfg.get("include_appids", []))
+    name_re = re.compile(scfg.get("exclude_name_regex") or r"^$")
+    games: list[Game] = []
+    for lib in steam_library_paths():
+        apps_dir = lib / "steamapps"
+        if not apps_dir.is_dir():
+            continue
+        for acf in sorted(apps_dir.glob("appmanifest_*.acf")):
+            try:
+                data = parse_text_vdf(acf.read_text("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                continue
+            state = data.get("AppState") or {}
+            try:
+                appid = int(state.get("appid") or 0)
+            except (TypeError, ValueError):
+                continue
+            name = (state.get("name") or "").strip()
+            if not appid or not name:
+                continue
+            try:
+                flags = int(state.get("StateFlags") or 0)
+                size = int(state.get("SizeOnDisk") or 0)
+            except (TypeError, ValueError):
+                continue
+            if appid not in include_ids:
+                if appid in exclude_ids:
+                    continue
+                if not (flags & 4) or size <= 0:
+                    continue
+                if name_re.search(name):
+                    continue
+            games.append(
+                Game(
+                    key=f"steam:{appid}",
+                    name=name,
+                    source="steam",
+                    launch_id=appid,
+                    detail=str(lib / "steamapps/common" / (state.get("installdir") or "")),
+                    extra={"appid": appid, "installdir": state.get("installdir") or ""},
+                )
+            )
+    return games
+
+
+# --------------------------------------------------------------------------- #
+# 来源 2：Unifideck 第三方（Epic / GOG / Ubisoft / Battle.net ...）
+# --------------------------------------------------------------------------- #
+def load_shortcuts() -> dict:
+    uid = steam_user_id()
+    if not uid:
+        return {}
+    path = STEAM_DIR / "userdata" / uid / "config/shortcuts.vdf"
+    if not path.exists():
+        return {}
+    try:
+        data = parse_binary_vdf(path.read_bytes())
+    except Exception as exc:  # noqa: BLE001
+        log(f"shortcuts.vdf 解析失败：{exc}")
+        return {}
+    return data.get("shortcuts") or {}
+
+
+def load_unifideck_cache() -> dict:
+    path = UNIFIDECK_DATA / "library_cache.json"
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def scan_unifideck(cfg: dict) -> list[Game]:
+    if not cfg["sources"]["unifideck"].get("enabled", True):
+        return []
+    cache = load_unifideck_cache()
+    installed_cache: dict[str, dict] = {}
+    for store, games in (cache.get("libraries") or {}).items():
+        if not isinstance(games, list):
+            continue
+        for g in games:
+            if isinstance(g, dict) and g.get("installed"):
+                sid = str(g.get("store_game_id") or "")
+                if sid:
+                    installed_cache[f"{store}:{sid}"] = g
+
+    ucfg = cfg["sources"]["unifideck"]
+    skip_re = re.compile(ucfg.get("exclude_name_regex") or r"^$")
+    games: list[Game] = []
+    for _idx, sc in load_shortcuts().items():
+        exe = str(sc.get("Exe") or "").strip().strip('"')
+        if not exe.endswith("/unifideck-launcher"):
+            continue
+        tags = sc.get("tags") or {}
+        tag_values = {str(v) for v in tags.values()} if isinstance(tags, dict) else set()
+        name = (sc.get("AppName") or "").strip()
+        if not name or skip_re.search(name):
+            continue
+        opts_raw = str(sc.get("LaunchOptions") or "")
+        if "ACTION=AUTH" in opts_raw.upper() or opts_raw.strip().strip('"').endswith("-auth"):
+            continue  # 商店登录/授权用的伪条目
+        try:
+            appid = unsigned32(int(sc.get("appid") or 0))
+        except (TypeError, ValueError):
+            continue
+        opts = str(sc.get("LaunchOptions") or "").strip().strip('"')
+        m = re.match(r"^([a-zA-Z0-9_]+):(.+)$", opts)
+        store, sid = (m.group(1), m.group(2)) if m else ("unifideck", str(appid))
+        info = installed_cache.get(f"{store}:{sid}", {})
+        launch = str(info.get("exe_path") or info.get("install_path") or "")
+
+        # Unifideck 的 tags 偶尔会滞后：安装完成、文件都在，shortcut 上却还留着
+        # "Not Installed"（例如装完 prefix 预热报错、或安装时断流）。这种情况以
+        # 库缓存 installed=True + 安装目录存在为准，否则会误删刚装好的游戏。
+        if "Not Installed" in tag_values:
+            path_ok = bool(launch) and Path(launch).exists()
+            if not (info.get("installed") and path_ok):
+                continue
+        games.append(
+            Game(
+                key=f"unifideck:{store}:{sid}",
+                name=name,
+                source="unifideck",
+                launch_id=appid,
+                detail=launch,
+                extra={"store": store, "store_game_id": sid, "appid": appid},
+                kind="unifideck",
+                exe=exe,
+                args=shlex.split(opts),
+            )
+        )
+    # 去重（同一个 appid 只留一条）
+    uniq: dict[int, Game] = {}
+    for g in games:
+        uniq.setdefault(g.launch_id, g)
+    return list(uniq.values())
+
+
+# --------------------------------------------------------------------------- #
+# 来源 4：手动添加的 non-Steam 快捷方式（PRAGMATA、P3R、Uncharted ...）
+# --------------------------------------------------------------------------- #
+def scan_manual(cfg: dict) -> list[Game]:
+    mcfg = cfg["sources"]["manual"]
+    if not mcfg.get("enabled", True):
+        return []
+    deny = re.compile(mcfg.get("deny_name_regex") or r"^$", re.I)
+    inc = re.compile(mcfg.get("include_name_regex") or r"(?!x)x", re.I)
+    forced = {str(n).strip().lower() for n in (mcfg.get("include_names") or []) if str(n).strip()}
+
+    games: list[Game] = []
+    for _idx, sc in load_shortcuts().items():
+        exe = str(sc.get("Exe") or "").strip().strip('"')
+        if not exe or exe == "steamos-nested-desktop":
+            continue
+        if exe.endswith("/unifideck-launcher") or exe.endswith("/rom-launcher"):
+            continue  # 已由 Unifideck / RomM 来源处理
+        name = (sc.get("AppName") or "").strip()
+        if not name:
+            continue
+        try:
+            appid = unsigned32(int(sc.get("appid") or 0))
+        except (TypeError, ValueError):
+            continue
+        low = exe.lower()
+        looks_game = low.endswith(".exe") or "/games/" in low
+        forced_here = name.lower() in forced
+        if not looks_game and not forced_here and not inc.search(name):
+            continue
+        if deny.search(name) and not forced_here and not inc.search(name):
+            continue
+
+        # 启动方式：.exe 走 Proton（LaunchOptions 里有 ~/fgmod/fgmod %command% 的先用 fgmod 包一层），
+        # 原生 Linux 可执行文件直接跑。
+        is_pe = low.endswith(".exe")
+        opts_raw = str(sc.get("LaunchOptions") or "").strip().strip('"')
+        tokens = shlex.split(opts_raw) if opts_raw else []
+        kind = "proton" if is_pe else "native"
+        extra_args: list[str] = []
+        if is_pe:
+            if any("%command%" in tok for tok in tokens):
+                kind = "fgmod"
+            extra_args = [
+                tok for tok in tokens
+                if "%command%" not in tok and not tok.endswith("/fgmod/fgmod")
+            ]
+
+        games.append(
+            Game(
+                key=f"shortcut:{appid}",
+                name=name,
+                source="manual",
+                launch_id=appid,
+                detail=exe,
+                extra={"appid": appid},
+                kind=kind,
+                exe=exe,
+                args=extra_args,
+            )
+        )
+    return games
+
+
+def shortcut_rows(cfg: dict) -> list[tuple[str, str, int, str]]:
+    """列出 Steam non-Steam 快捷方式，并标出归属：纳入 / 跳过 / 由其它来源接管。"""
+    mcfg = cfg["sources"]["manual"]
+    deny = re.compile(mcfg.get("deny_name_regex") or r"^$", re.I)
+    inc = re.compile(mcfg.get("include_name_regex") or r"(?!x)x", re.I)
+    forced = {str(n).strip().lower() for n in (mcfg.get("include_names") or []) if str(n).strip()}
+
+    rows: list[tuple[str, str, int, str]] = []
+    for _idx, sc in load_shortcuts().items():
+        exe = str(sc.get("Exe") or "").strip().strip('"')
+        name = (sc.get("AppName") or "").strip()
+        try:
+            appid = unsigned32(int(sc.get("appid") or 0))
+        except (TypeError, ValueError):
+            continue
+        if not name or not exe:
+            continue
+        low = exe.lower()
+        if low.endswith("/unifideck-launcher"):
+            status = "↪ Unifideck"
+        elif low.endswith("/rom-launcher"):
+            status = "↪ RomM"
+        else:
+            looks_game = low.endswith(".exe") or "/games/" in low
+            hit = name.lower() in forced or bool(inc.search(name))
+            denied = bool(deny.search(name)) and not hit
+            status = "✔ 纳入" if (looks_game or hit) and not denied else "✘ 跳过"
+        rows.append((status, name, appid, exe))
+    return rows
+
+
+def list_shortcuts(cfg: dict) -> int:
+    rows = shortcut_rows(cfg)
+    if not rows:
+        print("Steam 里没有可用的 non-Steam 快捷方式")
+        return 0
+    print(f"{'状态':<6}{'名称':<34}{'appid':<12}Exe")
+    print("-" * 116)
+    for status, name, appid, exe in rows:
+        print(f"{status:<14}{name[:32]:<34}{appid:<12}{exe[:58]}")
+    accepted = sum(1 for row in rows if row[0].startswith("✔"))
+    print("-" * 116)
+    print(f"共 {len(rows)} 个，纳入 {accepted} 个")
+    print('要纳入被跳过的：sunshine-game-sync --add "名称"  然后 --once 同步')
+    return 0
+
+
+def add_include_names(cfg: dict, names: list[str]) -> int:
+    """把名字写进 sources.manual.include_names（精确匹配，忽略大小写）。"""
+    manual = cfg.setdefault("sources", {}).setdefault("manual", {})
+    lst = manual.setdefault("include_names", [])
+    have = {str(x).strip().lower() for x in lst if str(x).strip()}
+    added: list[str] = []
+    for raw in names:
+        name = str(raw).strip()
+        if not name:
+            continue
+        if name.lower() not in have:
+            lst.append(name)
+            have.add(name.lower())
+            added.append(name)
+
+    known = {name for _ok, name, _appid, _exe in shortcut_rows(cfg)}
+    known_low = {n.lower() for n in known}
+    save_config(cfg)
+    if added:
+        print("已写入 include_names：" + "、".join(added))
+    else:
+        print("include_names 无变化（这些名字已经登记过）")
+    missing = [n for n in names if str(n).strip() and str(n).strip().lower() not in known_low]
+    for name in missing:
+        print(f"提醒：Steam 里没找到名为「{name}」的 non-Steam 快捷方式（仍已登记，之后添加会生效）")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 来源 3：RomM（romm-tender）已安装 ROM
+# --------------------------------------------------------------------------- #
+def scan_romm(cfg: dict) -> list[Game]:
+    if not cfg["sources"]["romm"].get("enabled", True):
+        return []
+    data = romm_data_dir()
+    if data is None:
+        return []
+    db = data / "romm_sync.db"
+    tmpdir = Path(tempfile.mkdtemp(prefix="sgs-romm-"))
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(db) + suffix)
+            if src.exists():
+                shutil.copy2(src, tmpdir / (db.name + suffix))
+        conn = sqlite3.connect(tmpdir / db.name)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT r.rom_id, r.name, r.fs_name, r.platform_slug, r.shortcut_app_id,
+                   i.file_path, i.launchable
+            FROM rom_installs i JOIN roms r ON r.rom_id = i.rom_id
+            """
+        ).fetchall()
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        log(f"RomM 数据库读取失败：{exc}")
+        return []
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    games: list[Game] = []
+    for row in rows:
+        file_path = Path(str(row["file_path"] or ""))
+        try:
+            launchable = int(row["launchable"] or 0)
+        except (TypeError, ValueError):
+            launchable = 0
+        if not file_path.exists() or not launchable:
+            continue
+        name = (row["name"] or row["fs_name"] or "").strip()
+        if not name:
+            continue
+        try:
+            appid = unsigned32(int(row["shortcut_app_id"] or 0))
+        except (TypeError, ValueError):
+            continue
+        games.append(
+            Game(
+                key=f"romm:{row['rom_id']}",
+                name=name,
+                source="romm",
+                launch_id=appid,
+                detail=str(file_path),
+                extra={
+                    "rom_id": int(row["rom_id"]),
+                    "platform": row["platform_slug"] or "",
+                    "file_path": str(file_path),
+                },
+                kind="romm",
+                exe="-",
+                args=[str(file_path)],
+            )
+        )
+    return games
+
+
+# --------------------------------------------------------------------------- #
+# 图标
+# --------------------------------------------------------------------------- #
+def grid_dir() -> Path:
+    uid = steam_user_id()
+    if uid:
+        return STEAM_DIR / "userdata" / uid / "config/grid"
+    return STEAM_DIR / "userdata" / "0" / "config/grid"
+
+
+def _first_existing(paths: list[Path]) -> Path | None:
+    for p in paths:
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def art_source(game: Game, cfg: dict | None = None) -> tuple[str, Path | None]:
+    """返回 (来源描述, 图片路径或 None)。"""
+    grid = grid_dir()
+    appid = game.launch_id
+    exts = ("png", "jpg", "jpeg", "webp")
+
+    # 1) Steam library 竖版封面（用户在 Steam 里改封面就写这里）
+    found = _first_existing([grid / f"{appid}p.{e}" for e in exts])
+    if found:
+        return "grid 竖版封面", found
+
+    # 2) 快捷方式自定义 icon
+    if game.source != "steam":
+        for _idx, sc in load_shortcuts().items():
+            try:
+                if unsigned32(int(sc.get("appid") or 0)) == appid:
+                    icon = str(sc.get("icon") or "").strip().strip('"')
+                    if icon and Path(icon).is_file():
+                        return "自定义 icon", Path(icon)
+            except (TypeError, ValueError):
+                continue
+
+    # 3) grid 小图标
+    found = _first_existing([grid / f"{appid}_icon.{e}" for e in exts])
+    if found:
+        return "grid 图标", found
+
+    # 4) grid 横版胶囊图（会被裁）
+    found = _first_existing([grid / f"{appid}.{e}" for e in exts])
+    if found:
+        return "grid 横版图", found
+
+    # 5) 来源自带
+    if game.source == "steam":
+        cache = STEAM_DIR / "appcache/librarycache" / str(appid)
+        found = _first_existing(
+            [cache / n for n in ("library_600x900.png", "library_600x900.jpg", "library_600x900_2x.jpg")]
+            + [cache / "header.jpg"]
+        )
+        if found:
+            return "Steam 本地缓存", found
+        art_cfg = (cfg or load_config())['art']
+        if art_cfg.get("allow_download", True):
+            exported = DATA_DIR / "downloads" / f"{appid}.jpg"
+            exported.parent.mkdir(parents=True, exist_ok=True)
+            for url in (
+                f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900.jpg",
+                f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg",
+                f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
+            ):
+                if _download(url, exported):
+                    return "Steam CDN", exported
+    elif game.source == "romm":
+        data = romm_data_dir()
+        cover = (data or ROMM_DATA) / "covers" / f"{game.extra.get('rom_id')}.png"
+        if cover.is_file():
+            return "RomM 封面", cover
+    return "无（占位图）", None
+
+
+def _download(url: str, dest: Path) -> bool:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "sunshine-game-sync/1.0"})
+        ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+            data = resp.read()
+        if not data:
+            return False
+        dest.write_bytes(data)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in (
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-sans-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        if Path(candidate).exists():
+            try:
+                return ImageFont.truetype(candidate, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _wrap(text: str, font, max_width: int) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for ch in text:
+        trial = current + ch
+        try:
+            width = font.getlength(trial)
+        except AttributeError:  # pragma: no cover
+            width = len(trial) * 10
+        if width > max_width and current:
+            lines.append(current)
+            current = ch
+        else:
+            current = trial
+    if current:
+        lines.append(current)
+    return lines[:5]
+
+
+def render_art(src: Path | None, dest: Path, title: str, art_cfg: dict) -> None:
+    """生成 600x900 封面：前景完整放入，余下用同图模糊铺满。"""
+    width = int(art_cfg.get("width", 600))
+    height = int(art_cfg.get("height", 900))
+    radius = float(art_cfg.get("blur_radius", 40))
+    brightness = float(art_cfg.get("background_brightness", 0.85))
+
+    if src is not None:
+        try:
+            img = Image.open(src)
+            img = ImageOps.exif_transpose(img).convert("RGB")
+        except Exception as exc:  # noqa: BLE001
+            log(f"封面读取失败 {src}：{exc}")
+            img = None
+    else:
+        img = None
+
+    if img is None:
+        canvas = Image.new("RGB", (width, height), (26, 27, 38))
+        draw = ImageDraw.Draw(canvas)
+        for y in range(height):
+            shade = int(26 + 40 * y / height)
+            draw.line([(0, y), (width, y)], fill=(shade, shade, shade + 12))
+        font = _font(width // 12)
+        lines = _wrap(title, font, width - 60)
+        total = len(lines) * int(width / 12 * 1.25)
+        y = (height - total) / 2
+        for line in lines:
+            try:
+                w = font.getlength(line)
+            except AttributeError:  # pragma: no cover
+                w = len(line) * 10
+            draw.text(((width - w) / 2, y), line, font=font, fill=(236, 236, 240))
+            y += int(width / 12 * 1.25)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(dest, "PNG", optimize=True)
+        return
+
+    background = ImageOps.fit(img, (width, height), method=Image.LANCZOS)
+    background = background.filter(ImageFilter.GaussianBlur(radius=radius))
+    background = ImageEnhance.Brightness(background).enhance(brightness)
+
+    foreground = ImageOps.contain(img, (width, height), method=Image.LANCZOS)
+    canvas = background.copy()
+    canvas.paste(foreground, ((width - foreground.width) // 2, (height - foreground.height) // 2))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(dest, "PNG", optimize=True)
+
+
+# --------------------------------------------------------------------------- #
+# Sunshine API
+# --------------------------------------------------------------------------- #
+class AuthError(RuntimeError):
+    pass
+
+
+class SunshineAPI:
+    def __init__(self, cfg: dict, secret: dict):
+        self.base = cfg["api"]["base_url"].rstrip("/")
+        self.timeout = int(cfg["api"].get("timeout", 15))
+        token = base64.b64encode(
+            f"{secret.get('username','')}:{secret.get('password','')}".encode("utf-8")
+        ).decode("ascii")
+        self.auth_header = f"Basic {token}"
+        self.ctx = ssl._create_unverified_context()
+
+    def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+        url = f"{self.base}{path}"
+        headers = {"Authorization": self.auth_header, "Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=self.timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise AuthError(f"{method} {path} -> HTTP {exc.code}（凭据失效？）") from exc
+            raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {exc.read()[:200]!r}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"无法连接 Sunshine {self.base}：{exc.reason}") from exc
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"raw": raw.decode("utf-8", "replace")}
+
+    def get_apps(self) -> list[dict]:
+        data = self._request("GET", "/api/apps")
+        if isinstance(data, dict):
+            apps = data.get("apps")
+            if isinstance(apps, list):
+                return apps
+            if "name" in data:
+                return [data]
+        if isinstance(data, list):
+            return data
+        raise RuntimeError(f"/api/apps 返回了意料之外的结构：{type(data)}")
+
+    def post_app(self, app: dict, index: int = -1) -> dict:
+        payload = dict(app)
+        payload["index"] = index
+        return self._request("POST", "/api/apps", payload)
+
+    def delete_app(self, index: int) -> dict:
+        return self._request("DELETE", f"/api/apps/{index}")
+
+
+# --------------------------------------------------------------------------- #
+# 同步
+# --------------------------------------------------------------------------- #
+APP_FIELDS = ("name", "cmd", "auto-detach", "image-path")
+
+
+def _app_signature(app: dict) -> tuple:
+    return tuple(str(app.get(k)) for k in APP_FIELDS)
+
+
+def apply_exclusions(games: list[Game], cfg: dict) -> list[Game]:
+    exc = cfg.get("exclude") or {}
+    names = {str(n).strip().lower() for n in exc.get("names", []) if str(n).strip()}
+    regexes = [re.compile(str(p), re.I) for p in exc.get("name_regex", []) if str(p).strip()]
+    appids = set()
+    for a in exc.get("appids", []):
+        try:
+            appids.add(int(a))
+        except (TypeError, ValueError):
+            continue
+    keys = {str(k) for k in exc.get("keys", []) if str(k).strip()}
+
+    kept: list[Game] = []
+    for game in games:
+        if game.key in keys or game.launch_id in appids:
+            continue
+        if game.name.strip().lower() in names:
+            continue
+        if any(r.search(game.name) for r in regexes):
+            continue
+        kept.append(game)
+    return kept
+
+
+def assemble_games(cfg: dict) -> list[Game]:
+    games: list[Game] = []
+    games.extend(scan_steam(cfg))
+    games.extend(scan_unifideck(cfg))
+    games.extend(scan_romm(cfg))
+    games.extend(scan_manual(cfg))
+    games = apply_exclusions(games, cfg)
+
+    # 同一个 appid 只保留最靠前的来源
+    seen: set[int] = set()
+    deduped: list[Game] = []
+    for game in games:
+        if game.launch_id in seen:
+            continue
+        seen.add(game.launch_id)
+        deduped.append(game)
+    games = deduped
+
+    # 名称去重
+    counts: dict[str, int] = {}
+    for game in sorted(games, key=lambda g: g.key):
+        counts[game.name] = counts.get(game.name, 0) + 1
+    used: set[str] = set()
+    out: list[Game] = []
+    for game in sorted(games, key=lambda g: (g.source, g.name)):
+        name = game.name
+        if counts.get(name, 0) > 1:
+            label = {"steam": "Steam", "unifideck": "Unifideck", "romm": "RomM"}.get(game.source, game.source)
+            name = f"{game.name} ({label})"
+        base, n = name, 2
+        while name in used:
+            name = f"{base} #{n}"
+            n += 1
+        used.add(name)
+        game.name = name
+        out.append(game)
+    prefix = cfg.get("naming", {}).get("prefix") or ""
+    if prefix:
+        for game in out:
+            game.name = prefix + game.name
+    return out
+
+
+def _locate(apps: list[dict], name: str, image_path: str) -> int | None:
+    for i, app in enumerate(apps):
+        if app.get("name") == name:
+            return i
+    if image_path:
+        for i, app in enumerate(apps):
+            if str(app.get("image-path") or "") == image_path:
+                return i
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 串流状态检测
+#
+# Sunshine 的 POST /api/apps 与 DELETE /api/apps/<i> 末尾都会调用 proc::refresh()，
+# 而 refresh 会重新读 apps.json；应用列表一旦变化，正在运行的会话会被终止。
+# 实测：删除一个条目后，同一秒 journal 里出现 "Process terminated"，客户端瞬间断流。
+# 所以列表写入必须避开串流时段。
+# --------------------------------------------------------------------------- #
+SUNSHINE_SERVICES = (
+    "app-dev.lizardbyte.app.Sunshine.service",
+    "sunshine.service",
+)
+_sunshine_unit: str | None = None
+
+
+def sunshine_unit() -> str:
+    global _sunshine_unit
+    if _sunshine_unit is not None:
+        return _sunshine_unit
+    for unit in SUNSHINE_SERVICES:
+        try:
+            rc = subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", unit],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            ).returncode
+        except (OSError, subprocess.SubprocessError):
+            _sunshine_unit = ""
+            return _sunshine_unit
+        if rc == 0:
+            _sunshine_unit = unit
+            return _sunshine_unit
+    _sunshine_unit = ""
+    return _sunshine_unit
+
+
+# 串流期间 Sunshine 会把默认音频 sink 切到这个名字，结束时再切回本地的 sink。
+STREAM_SINK = "sink-sunshine-stereo"
+
+
+def _default_sink() -> str | None:
+    """当前 PipeWire/PulseAudio 的默认音频 sink 名；拿不到返回 None。"""
+    try:
+        out = subprocess.run(
+            ["pactl", "get-default-sink"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    name = out.stdout.strip()
+    return name or None
+
+
+def _journal_state() -> tuple[str, float, str]:
+    """从 Sunshine 日志里取会话状态：返回 (状态, 最后事件的时间戳, 本会话的音频 sink 状态)。
+
+    状态取值 "connected" / "disconnected" / ""（最近 12 小时没有会话记录）。
+    sink 取值 "on"（已切到串流 sink）/ "off"（已切回本地 sink）/ ""（还没有相关记录）。
+    "Process terminated" 也算会话结束——会话被提前终止时 Sunshine 不一定补写
+    CLIENT DISCONNECTED，只认 CONNECTED/DISCONNECTED 会永久卡在"正在串流"。
+    """
+    unit = sunshine_unit()
+    if not unit:
+        return "", 0.0, ""
+    try:
+        out = subprocess.run(
+            ["journalctl", "--user", "-u", unit, "--since", "-12 hours",
+             "--no-pager", "-o", "short-iso"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "", 0.0, ""
+    state, stamp, sink = "", 0.0, ""
+    for line in out.stdout.splitlines():
+        if "CLIENT CONNECTED" in line:
+            state, sink = "connected", ""
+        elif "CLIENT DISCONNECTED" in line or "Process terminated" in line:
+            state = "disconnected"
+        elif "Setting default sink to:" in line:
+            sink = "on" if STREAM_SINK in line else "off"
+            continue
+        else:
+            continue
+        token = line.split(" ", 1)[0]
+        try:
+            stamp = datetime.fromisoformat(token).timestamp()
+        except ValueError:
+            stamp = time.time()
+    return state, stamp, sink
+
+
+SESSION_STALE_SECONDS = 6 * 3600
+
+
+def stream_active() -> bool:
+    """当前是否有 Moonlight 客户端正在串流。
+
+    只信 Sunshine 自己的会话日志：CLIENT CONNECTED / CLIENT DISCONNECTED /
+    Process terminated。不能用 ss 探测套接字：Moonlight 视频/控制走的是没 connect
+    的 UNCONN UDP（`ss -u` 默认根本不显示，要 `-a` 才看得到），RTSP 的 TCP 握手完
+    就关，2026-12-04 因此在串流中被误判成"会话已结束"，写入列表把正在串流的会话掐断。
+    Sunshine 万一没写结束日志，用默认音频 sink 兜底：串流中它会把默认 sink 切到
+    sink-sunshine-stereo，会话结束时必然切回本地 sink。
+    """
+    if os.environ.get("SGS_FORCE_STREAM"):  # 调试用：强制认为正在串流
+        return True
+    state, stamp, sink = _journal_state()
+    if state != "connected":
+        return False
+    now = time.time()
+    if stamp and now - stamp > SESSION_STALE_SECONDS:
+        log("日志显示会话已超过 6 小时，按已结束处理")
+        return False
+    if sink == "off":
+        log("Sunshine 已把默认音频 sink 切回本地，按会话已结束处理")
+        return False
+    if sink == "on":
+        current = _default_sink()
+        if current is not None and STREAM_SINK not in current:
+            log(f"Sunshine 已把默认音频 sink 切回 [{current}]，按会话已结束处理")
+            return False
+    return True
+
+
+def backup_apps_json() -> None:
+    src = SUNSHINE_DIR / "apps.json"
+    if not src.exists():
+        return
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dst = BACKUP_DIR / f"apps.json.{stamp}.bak"
+    shutil.copy2(src, dst)
+    backups = sorted(BACKUP_DIR.glob("apps.json.*.bak"))
+    for old in backups[:-5]:
+        old.unlink(missing_ok=True)
+
+
+def plan_sync(cfg: dict, api: SunshineAPI, state: dict, dry: bool) -> dict:
+    art_cfg = cfg["art"]
+    games = assemble_games(cfg)
+    state_apps = state.setdefault("apps", {})
+
+    current = api.get_apps()
+    by_name = {str(a.get("name")): a for a in current}
+
+    report = {
+        "add": [], "update": [], "remove": [], "adopt": [], "same": 0, "art": [],
+        "games": games, "state": {}, "apps": current,
+    }
+
+    desired_names = set()
+
+    for game in games:
+        slug = sha1_text(game.key)[:16]
+        art_path = ART_DIR / f"{slug}.png"
+        source_desc, source_path = art_source(game, cfg)
+        source_sha = ""
+        if source_path is not None:
+            try:
+                source_sha = sha1_file(source_path)
+            except OSError:
+                source_sha = ""
+        want_sha = sha1_text(f"{source_sha}|{art_cfg}|{game.name}")
+        have = state_apps.get(game.name, {})
+        need_art = (
+            not art_path.exists()
+            or have.get("art_sha") != want_sha
+        )
+        if need_art:
+            report["art"].append((game.name, source_desc, art_path))
+
+        app = {
+            "name": game.name,
+            "cmd": game.cmd,
+            "auto-detach": True,
+            "image-path": str(art_path),
+        }
+
+        desired_names.add(game.name)
+
+        if game.name not in by_name:
+            report["add"].append((game, app, need_art))
+        elif game.name in state_apps:
+            # 只有 Sunshine 里的条目内容真的变了才算"更新"。封面重新渲染只动本地
+            # 文件，Sunshine 从磁盘读图，不需要（也不应该）为此 POST 一次列表：
+            # 每次写列表都会 proc::refresh()，串流中会把会话掐断。
+            if _app_signature(by_name[game.name]) != _app_signature(app):
+                report["update"].append((game, app, need_art))
+            else:
+                report["same"] += 1
+        else:
+            report["adopt"].append((game, app))
+
+        report["state"][game.name] = {
+            "key": game.key,
+            "source": game.source,
+            "cmd": game.cmd,
+            "art_sha": want_sha,
+            "art_path": str(art_path),
+            "art_source": source_desc,
+            "appid": game.launch_id,
+            "detail": game.detail,
+        }
+
+    for name in list(state_apps.keys()):
+        if name not in desired_names and name not in report["remove"]:
+            report["remove"].append(name)
+
+    # 孤儿条目：cmd 或封面指向本脚本的目录，但 state 里已经没记录（旧版本在"算好计划
+    # 但因串流暂缓"时提前改掉了 state，会留下这种条目：图被清掉、条目还挂在列表里）。
+    art_prefix = str(ART_DIR) + os.sep
+    for name, app in by_name.items():
+        if name in desired_names or name in state_apps or name in report["remove"]:
+            continue
+        cmd = str(app.get("cmd") or "")
+        image = str(app.get("image-path") or "")
+        # 只认两种签名：非 Steam 条目走我们的包装器；Steam 条目是 rungameid + 我们的封面。
+        # 手工条目（Desktop/USBIP 等）即使封面放在 art/ 下也不能碰。
+        ours = cmd.startswith((str(OPEN_DETAILS_WRAPPER), str(LAUNCH_WRAPPER))) or (
+            cmd.startswith("steam steam://rungameid/") and image.startswith(art_prefix)
+        )
+        if ours:
+            report["remove"].append(name)
+
+    return report
+
+
+def pending_count(report: dict) -> int:
+    """本次同步真正要干的活：新增/更新/移除条目，加上需要重新渲染的封面。
+
+    封面重渲染只写本地 PNG，不进 Sunshine 列表，所以不算串流风险，但也不能
+    因为"列表没变"就整批跳过——否则封面永远不会更新。
+    """
+    adopt = {g.name for g, _a in report["adopt"]}
+    art = sum(1 for name, _desc, _path in report["art"] if name not in adopt)
+    return len(report["add"]) + len(report["update"]) + len(report["remove"]) + art
+
+
+def print_report(report: dict, dry: bool) -> None:
+    games = report["games"]
+    print()
+    print(f"{'动作':<6}{'名称':<40}{'来源':<10}详情")
+    print("-" * 110)
+    for game, _app, _need in report["add"]:
+        print(f"{'新增':<6}{game.name[:38]:<40}{game.source:<10}{game.detail[:50]}")
+    for game, _app, _need in report["update"]:
+        print(f"{'更新':<6}{game.name[:38]:<40}{game.source:<10}{game.detail[:50]}")
+    for game, _app in report["adopt"]:
+        print(f"{'认领':<6}{game.name[:38]:<40}{game.source:<10}已存在同名条目，仅记录不覆盖")
+    for name in report["remove"]:
+        print(f"{'移除':<6}{name[:38]:<40}{'-':<10}已不在已安装列表")
+    print("-" * 110)
+    print(
+        f"游戏总数 {len(games)}｜新增 {len(report['add'])}｜更新 {len(report['update'])}｜"
+        f"移除 {len(report['remove'])}｜认领 {len(report['adopt'])}｜未变 {report['same']}"
+    )
+    if report["art"]:
+        print(f"\n封面需要生成 {len(report['art'])} 张：")
+        for name, desc, path in report["art"][:200]:
+            print(f"  - {name[:36]:<38} <- {desc}")
+    if dry:
+        print("\n（dry-run：不修改 Sunshine 应用列表，不写 state/art；仅会把需要的封面缓存到本地）")
+
+
+def cleanup_art(state: dict, apps: list[dict] | None = None) -> None:
+    """删掉已经不对应任何纳管条目的封面文件。
+
+    apps.json 里仍被引用的封面永远保留——否则会出现"条目还在、图没了"的残缺条目。
+    """
+    if not ART_DIR.is_dir():
+        return
+    keep = {str(info.get("art_path")) for info in state.get("apps", {}).values() if info.get("art_path")}
+    for app in apps or []:
+        image = str(app.get("image-path") or "")
+        if image:
+            keep.add(image)
+    for png in ART_DIR.glob("*.png"):
+        if str(png) not in keep:
+            png.unlink(missing_ok=True)
+
+
+def apply_sync(cfg: dict, api: SunshineAPI, state: dict, report: dict) -> None:
+    art_cfg = cfg["art"]
+    state_apps = state.setdefault("apps", {})
+
+    # 1) 先生成封面（写本地文件，安全）。认领的条目不动（它们的封面不是我们的）
+    adopt_names = {g.name for g, _a in report["adopt"]}
+    for name, _desc, art_path in report["art"]:
+        if name in adopt_names:
+            continue
+        game = next((g for g in report["games"] if g.name == name), None)
+        if game is None:
+            continue
+        _source_desc, source_path = art_source(game, cfg)
+        render_art(source_path, art_path, game.name, art_cfg)
+
+    # 2) 再改 Sunshine（先备份 apps.json）
+    if report["add"] or report["update"] or report["remove"]:
+        backup_apps_json()
+
+    # 3) 删除
+    for name in report["remove"]:
+        for _attempt in range(5):
+            apps = api.get_apps()
+            info = state_apps.get(name) or {}
+            index = _locate(apps, name, str(info.get("art_path") or ""))
+            if index is None:
+                log(f"跳过删除（已不存在）：{name}")
+                break
+            api.delete_app(index)
+            state_apps.pop(name, None)
+            log(f"已删除：{name}")
+            break
+
+    # 4) 新增
+    for game, app, _need in report["add"]:
+        api.post_app(app, -1)
+        log(f"已新增：{game.name}  ->  {game.cmd}")
+
+    # 5) 更新
+    for game, app, _need in report["update"]:
+        for _attempt in range(5):
+            apps = api.get_apps()
+            index = _locate(apps, game.name, app["image-path"])
+            if index is None:
+                api.post_app(app, -1)
+                log(f"已重新新增：{game.name}")
+                break
+            if _app_signature(apps[index]) == _app_signature(app):
+                # 内容一致就不写：写一次列表 = 一次 proc::refresh()
+                log(f"跳过更新（Sunshine 里内容已一致）：{game.name}")
+                break
+            api.post_app(app, index)
+            log(f"已更新：{game.name}")
+            break
+
+    for game, _app in report["adopt"]:
+        log(f"已认领既有条目：{game.name}")
+
+    state_apps.update(report.get("state") or {})
+    if report["add"] or report["update"] or report["remove"]:
+        cleanup_art(state, api.get_apps())
+    else:
+        cleanup_art(state)
+    state["last_sync"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    save_state(state)
+
+
+# --------------------------------------------------------------------------- #
+# inotify 监听
+# --------------------------------------------------------------------------- #
+IN_MODIFY = 0x00000002
+IN_ATTRIB = 0x00000004
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+WATCH_MASK = (
+    IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO
+    | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+)
+
+EVENT_STRUCT = struct.Struct("iIII")
+
+
+def watch_paths(cfg: dict) -> list[Path]:
+    paths: list[Path] = []
+    for lib in steam_library_paths():
+        paths.append(lib / "steamapps")
+        paths.append(lib / "steamapps/common")
+    uid = steam_user_id()
+    if uid:
+        paths.append(STEAM_DIR / "userdata" / uid / "config")
+        paths.append(STEAM_DIR / "userdata" / uid / "config/grid")
+    paths.append(UNIFIDECK_DATA)
+    for cand in ROMM_DATA_CANDIDATES:
+        paths.append(cand)
+    out, seen = [], set()
+    for p in paths:
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp.is_dir() and rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+class Inotify:
+    def __init__(self):
+        import ctypes
+
+        self.ctypes = ctypes
+        self.libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1 failed")
+        self.watched: dict[int, str] = {}
+
+    def add(self, path: Path) -> None:
+        wd = self.libc.inotify_add_watch(
+            self.fd, str(path).encode("utf-8"), WATCH_MASK
+        )
+        if wd >= 0:
+            self.watched[wd] = str(path)
+
+    def drain(self) -> int:
+        total = 0
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            if not data:
+                break
+            offset = 0
+            while offset < len(data):
+                wd, mask, _cookie, length = EVENT_STRUCT.unpack_from(data, offset)
+                offset += EVENT_STRUCT.size + length
+                total += 1
+        return total
+
+
+def run_watch(cfg: dict, api: SunshineAPI, state: dict) -> int:
+    debounce = float(cfg["watch"].get("debounce_seconds", 4))
+    poll = float(cfg["watch"].get("poll_seconds", 300))
+
+    ino = Inotify()
+    for path in watch_paths(cfg):
+        ino.add(path)
+
+    log(f"开始监听 {len(ino.watched)} 个目录，兜底轮询 {int(poll)}s")
+
+    defer = bool(cfg["watch"].get("defer_while_streaming", True))
+    retry = float(cfg["watch"].get("stream_retry_seconds", 5))
+    retry_at: float | None = None
+    waiting_logged = False
+
+    def do_sync(tag: str) -> None:
+        nonlocal retry_at, waiting_logged
+        retry_at = None
+        try:
+            report = plan_sync(cfg, api, state, dry=False)
+            total = pending_count(report)
+            if total:
+                if defer:
+                    jstate, stamp, sink = _journal_state()
+                    log(f"[{tag}] 检测串流：日志={jstate or '无记录'} "
+                        f"最后={time.strftime('%H:%M:%S', time.localtime(stamp)) if stamp else '-'} "
+                        f"sink={sink or '-'} 当前sink={_default_sink() or '?'}")
+                if defer and stream_active():
+                    # 改列表会 proc::refresh() 并掐断当前会话，等串流结束再应用
+                    log(f"[{tag}] 正在串流，暂缓同步 {total} 项（串流结束后自动应用）")
+                    retry_at = time.monotonic() + retry
+                    waiting_logged = True
+                    return
+                apply_sync(cfg, api, state, report)
+                print_report(report, dry=False)
+            else:
+                waiting_logged = False
+                log(f"[{tag}] 无变化（{len(report['games'])} 个游戏）")
+                cleanup_art(state, report.get("apps"))
+            for path in watch_paths(cfg):
+                ino.add(path)
+        except AuthError as exc:
+            log(f"[{tag}] 认证失败：{exc} -> 运行 sunshine-game-sync passwd 更新密码")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[{tag}] 同步失败：{exc}")
+
+    do_sync("启动")
+    next_poll = time.monotonic() + poll
+    pending_since: float | None = None
+
+    while True:
+        now = time.monotonic()
+        deadlines = [next_poll]
+        if pending_since is not None:
+            deadlines.append(pending_since + debounce)
+        if retry_at is not None:
+            deadlines.append(retry_at)
+        timeout = max(0.0, min(deadlines) - now)
+        try:
+            ready, _, _ = select.select([ino.fd], [], [], timeout)
+        except InterruptedError:
+            continue
+        if ready:
+            events = ino.drain()
+            if events:
+                if pending_since is None:
+                    pending_since = time.monotonic()
+        now = time.monotonic()
+        if pending_since is not None and now - pending_since >= debounce:
+            pending_since = None
+            do_sync("变更")
+            next_poll = time.monotonic() + poll
+        elif retry_at is not None and now >= retry_at:
+            do_sync("等待串流结束" if waiting_logged else "变更")
+            next_poll = time.monotonic() + poll
+        elif now >= next_poll:
+            do_sync("定时")
+            next_poll = time.monotonic() + poll
+
+
+# --------------------------------------------------------------------------- #
+# 移除
+# --------------------------------------------------------------------------- #
+def remove_all(cfg: dict, api: SunshineAPI, state: dict, purge: bool, force: bool = False) -> None:
+    names = list(state.get("apps", {}).keys())
+    if not names:
+        log("state 里没有由本脚本创建的条目")
+    elif not force and cfg["watch"].get("defer_while_streaming", True) and stream_active():
+        log("正在串流，删除条目会掐断当前会话；等串流结束后再执行，或加 --force")
+        return
+    else:
+        backup_apps_json()
+        for name in names:
+            info = state["apps"].get(name) or {}
+            apps = api.get_apps()
+            index = _locate(apps, name, str(info.get("art_path") or ""))
+            if index is None:
+                log(f"跳过（已不存在）：{name}")
+                continue
+            api.delete_app(index)
+            log(f"已删除：{name}")
+    state["apps"] = {}
+    state["last_sync"] = None
+    save_state(state)
+
+    if purge:
+        for path in (ART_DIR, BACKUP_DIR, STATE_FILE, SECRET_FILE):
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                elif path.exists():
+                    path.unlink()
+            except OSError as exc:
+                log(f"清理失败 {path}：{exc}")
+        log("已清理 state / art / secret")
+
+
+# --------------------------------------------------------------------------- #
+# 卸载（即使 install.sh 已经找不到了，也能从已安装状态自清理）
+# --------------------------------------------------------------------------- #
+def _confirm(question: str) -> bool:
+    try:
+        answer = input(question).strip().lower()
+    except EOFError:
+        return False
+    return answer in ("", "y", "yes")
+
+
+def uninstall(purge: bool, assume_yes: bool = False) -> int:
+    """停服务、删服务单元与脚本；purge=True 时连配置和数据一起删。"""
+    print("将卸载 sunshine-game-sync：")
+    print(f"  本程序     {Path(sys.argv[0]).resolve()}")
+    print(f"  服务单元   {UNIT_FILE}")
+    print(f"  程序文件   {BIN_DIR}/sunshine-*（{len(INSTALLED_BINS)} 个）")
+    if purge:
+        print(f"  配置数据   {CFG_DIR}、{DATA_DIR}（--purge，一起删除）")
+    else:
+        print(f"  配置数据   {CFG_DIR}、{DATA_DIR}（保留，重装可复用）")
+    if not assume_yes and not _confirm("确认继续？[y/N] "):
+        print("已取消")
+        return 0
+
+    # 1) 先从 Sunshine 撤回本脚本创建的条目（配置 / 凭据 / state 都在时）
+    if CONFIG_FILE.exists() and SECRET_FILE.exists() and STATE_FILE.exists():
+        try:
+            cfg = load_config()
+            api = SunshineAPI(cfg, load_secret())
+            remove_all(cfg, api, load_state(), purge=False, force=True)
+        except SystemExit as exc:
+            log(f"跳过撤回 Sunshine 条目：{exc}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"撤回 Sunshine 条目失败：{exc}")
+    elif STATE_FILE.exists():
+        log("跳过撤回 Sunshine 条目（缺配置或凭据，可用 --uninstall --purge 直接清掉）")
+
+    # 2) 停服务、删单元与悬空的 wants 链接
+    if shutil.which("systemctl") and UNIT_FILE.exists():
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", UNIT_FILE.name],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False,
+        )
+    for path in (UNIT_FILE, WANTS_FILE):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log(f"删除失败 {path}：{exc}")
+    if shutil.which("systemctl") and UNIT_FILE.parent.exists():
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False,
+        )
+
+    # 3) 删程序文件（正在运行的自己也能删，Linux 允许）
+    for name in INSTALLED_BINS:
+        path = BIN_DIR / name
+        try:
+            if path.exists():
+                path.unlink()
+                log(f"已删除 {path}")
+        except OSError as exc:
+            log(f"删除失败 {path}：{exc}")
+    try:
+        BIN_DIR.rmdir()  # 只有空目录才会成功
+    except OSError:
+        pass
+
+    # 4) 可选：配置与数据
+    if purge:
+        for path in (CFG_DIR, DATA_DIR):
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                elif path.exists():
+                    path.unlink()
+                log(f"已删除 {path}")
+            except OSError as exc:
+                log(f"删除失败 {path}：{exc}")
+
+    print("卸载完成。")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 排除名单维护
+# --------------------------------------------------------------------------- #
+def update_exclusions(cfg: dict, values: list[str], remove: bool) -> None:
+    exc = cfg.setdefault("exclude", {})
+    for key in ("names", "name_regex", "appids", "keys"):
+        exc.setdefault(key, [])
+
+    for raw in values:
+        text = raw.strip()
+        if not text:
+            continue
+        if text.isdigit():
+            bucket_name, value = "appids", int(text)
+        elif re.match(r"^(steam|shortcut|unifideck|romm):", text):
+            bucket_name, value = "keys", text
+        else:
+            bucket_name, value = "names", text
+        bucket = exc[bucket_name]
+        if remove:
+            exc[bucket_name] = [x for x in bucket if str(x).lower() != str(value).lower()]
+        elif str(value).lower() not in {str(x).lower() for x in bucket}:
+            bucket.append(value)
+
+
+def print_exclusions(cfg: dict) -> None:
+    exc = cfg.get("exclude") or {}
+    total = sum(len(exc.get(k) or []) for k in ("names", "name_regex", "appids", "keys"))
+    print(f"排除名单（{total} 条）：")
+    for key, label in (
+        ("names", "名称"),
+        ("name_regex", "名称正则"),
+        ("appids", "appid"),
+        ("keys", "内部 key"),
+    ):
+        for item in exc.get(key) or []:
+            print(f"  [{label}] {item}")
+    if not total:
+        print("  （空）")
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def auto_confirm_enabled() -> bool:
+    """自动按 A 是否开启（读开关文件，缺省开启）。"""
+    try:
+        return AUTO_CONFIRM_FILE.read_text("utf-8").strip().lower() != "off"
+    except OSError:
+        return True
+
+
+def set_auto_confirm(enabled: bool) -> None:
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    AUTO_CONFIRM_FILE.write_text("on\n" if enabled else "off\n", "utf-8")
+
+
+def cmd_status(cfg: dict, state: dict) -> None:
+    apps = state.get("apps", {})
+    print(f"配置文件   : {CONFIG_FILE} ({'存在' if CONFIG_FILE.exists() else '不存在'})")
+    print(f"凭据文件   : {SECRET_FILE} ({'存在' if SECRET_FILE.exists() else '不存在'})")
+    print(f"state 文件 : {STATE_FILE}")
+    print(f"封面目录   : {ART_DIR}")
+    print(f"上次同步   : {state.get('last_sync') or '从未'}")
+    state_name, stamp, sink = _journal_state()
+    print(f"串流状态   : {'正在串流' if stream_active() else '空闲'}"
+          f"（日志 {state_name or '无记录'}"
+          f"{'，最后事件 ' + time.strftime('%H:%M:%S', time.localtime(stamp)) if stamp else ''}"
+          f"{'，sink ' + sink if sink else ''}）")
+    print(f"自动按 A   : {'开启' if auto_confirm_enabled() else '关闭'}"
+          f"（sunshine-game-sync --auto-confirm {'off' if auto_confirm_enabled() else 'on'} 可切换）")
+    print(f"纳管条目   : {len(apps)}")
+    for name, info in sorted(apps.items()):
+        print(f"  - {name:<40} {info.get('source','?'):<10} {info.get('key','')}")
+    if apps:
+        try:
+            api = SunshineAPI(cfg, load_secret())
+            current = api.get_apps()
+            print(f"\nSunshine 当前应用数：{len(current)}")
+            managed = {a.get('name') for a in current} & set(apps)
+            print(f"其中由本脚本管理：{len(managed)}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"\n无法查询 Sunshine：{exc}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sunshine-game-sync",
+        description="把已安装游戏（Steam / Unifideck / RomM）同步到 Sunshine 应用列表",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="只打印计划，不做任何修改")
+    parser.add_argument("--once", action="store_true", help="同步一次")
+    parser.add_argument("--watch", action="store_true", help="常驻监听并持续同步")
+    parser.add_argument("--remove-all", action="store_true", help="删除本脚本创建的全部条目")
+    parser.add_argument(
+        "--uninstall", action="store_true",
+        help="卸载本机安装（停止服务、删除服务单元与程序文件）；--purge 连配置和数据一起删",
+    )
+    parser.add_argument(
+        "--purge", action="store_true",
+        help="配合 --remove-all 删 state/art/secret；配合 --uninstall 删配置和数据",
+    )
+    parser.add_argument("--status", action="store_true", help="显示状态")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="正在串流时也立即应用改动（会中断当前串流）",
+    )
+    parser.add_argument(
+        "--exclude", action="append", metavar="名称|APPID|KEY",
+        help="把某个游戏加入排除名单（可重复，写回 config.json）",
+    )
+    parser.add_argument(
+        "--unexclude", action="append", metavar="名称|APPID|KEY",
+        help="从排除名单里移除（可重复）",
+    )
+    parser.add_argument("--exclude-list", action="store_true", help="列出排除名单")
+    parser.add_argument("--list-shortcuts", action="store_true",
+                        help="列出 Steam 的 non-Steam 快捷方式及是否会被纳入")
+    parser.add_argument("--add", action="append", metavar="名称",
+                        help="把 Steam non-Steam 快捷方式按名字纳入同步（可重复，连同名去重）")
+    parser.add_argument(
+        "--auto-confirm", choices=["on", "off", "status"], metavar="{on,off,status}",
+        help="非 Steam 游戏：详情页出现后是否自动按 A 开始（on/off，status 查看）",
+    )
+    parser.add_argument("command", nargs="?", choices=["passwd"], help="passwd：更新 API 密码")
+    args = parser.parse_args(argv)
+
+    if args.uninstall:
+        return uninstall(purge=args.purge, assume_yes=args.force)
+
+    cfg = load_config()
+    state = load_state()
+
+    if args.add:
+        return add_include_names(cfg, args.add)
+    if args.list_shortcuts:
+        return list_shortcuts(cfg)
+
+    if args.status:
+        cmd_status(cfg, state)
+        return 0
+
+    if args.auto_confirm:
+        if args.auto_confirm == "status":
+            print("自动按 A：%s" % ("开启" if auto_confirm_enabled() else "关闭"))
+        else:
+            set_auto_confirm(args.auto_confirm == "on")
+            print("自动按 A 已%s" % ("开启" if args.auto_confirm == "on" else "关闭")
+                  + "（只影响之后打开的非 Steam 游戏）")
+        return 0
+
+    if args.exclude_list or args.exclude or args.unexclude:
+        if args.exclude:
+            update_exclusions(cfg, args.exclude, remove=False)
+        if args.unexclude:
+            update_exclusions(cfg, args.unexclude, remove=True)
+        if args.exclude or args.unexclude:
+            save_config(cfg)
+            log("排除名单已写入配置；跑一次 --once 或等下一次同步生效")
+        print_exclusions(cfg)
+        return 0
+
+    if args.command == "passwd":
+        secret = load_secret()
+        password = getpass.getpass("Sunshine Web 密码：")
+        secret["password"] = password
+        SECRET_FILE.write_text(json.dumps(secret, ensure_ascii=False, indent=2) + "\n", "utf-8")
+        os.chmod(SECRET_FILE, 0o600)
+        log("密码已更新")
+        return 0
+
+    api = SunshineAPI(cfg, load_secret())
+
+    if args.remove_all:
+        remove_all(cfg, api, state, purge=args.purge, force=args.force)
+        return 0
+
+    if args.watch:
+        return run_watch(cfg, api, state)
+
+    if args.once or args.dry_run:
+        report = plan_sync(cfg, api, state, dry=args.dry_run)
+        print_report(report, dry=args.dry_run)
+        if not args.dry_run:
+            pending = pending_count(report)
+            if (
+                pending
+                and not args.force
+                and cfg["watch"].get("defer_while_streaming", True)
+                and stream_active()
+            ):
+                log(f"正在串流，暂缓同步 {pending} 项；串流结束后再跑一次，或加 --force 立即应用（会中断串流）")
+            else:
+                apply_sync(cfg, api, state, report)
+                log("同步完成")
+        return 0
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

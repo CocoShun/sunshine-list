@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# sunshine-game-launch —— 由 sunshine-game-sync 生成的 apps.json 调用的直启包装器。
+#
+# 为什么需要它：这台机器的 Steam 客户端无法用 `steam steam://rungameid/<id>`
+# 唤起任何「非 Steam 快捷方式」（console_log.txt 里报 "Unknown GameID type"），
+# 所以 Unifideck / RomM / 手动添加的游戏只能绕过 Steam 直接启动。
+#
+# 用法：sunshine-game-launch <kind> <appid> <exe> [args...]
+#   kind = unifideck | romm | proton | fgmod | native
+set -u
+
+KIND="${1:-}"
+APPID="${2:-0}"
+EXE="${3:-}"
+if [ -z "$KIND" ] || [ "$#" -lt 3 ]; then
+  echo "用法: sunshine-game-launch <kind> <appid> <exe> [args...]" >&2
+  exit 2
+fi
+shift 3
+
+STEAM_HOME="${HOME}/.local/share/Steam"
+COMPAT_DATA="$STEAM_HOME/steamapps/compatdata/$APPID"
+DEFAULT_PROTON="$STEAM_HOME/compatibilitytools.d/GE-Proton11-15/proton"
+PROTON="${SUNSHINE_SYNC_PROTON:-$DEFAULT_PROTON}"
+
+# Sunshine 是用户级服务，环境里不一定有这些；补齐后再启动游戏。
+export DISPLAY="${DISPLAY:-:0}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_HOME"
+
+# 优先用这个 app 在 Steam 里记录的兼容工具，找不到再用默认的 GE-Proton。
+resolve_proton() {
+  local tool prefix candidate
+  if [ -f "$COMPAT_DATA/config_info" ]; then
+    tool="$(head -n 1 "$COMPAT_DATA/config_info" 2>/dev/null | tr -d '\r')"
+    prefix="$(sed -n 2p "$COMPAT_DATA/config_info" 2>/dev/null | tr -d '\r')"
+    for candidate in \
+      "${prefix}proton" \
+      "$STEAM_HOME/compatibilitytools.d/$tool/proton" \
+      "$STEAM_HOME/steamapps/common/$tool/proton"; do
+      if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        printf '%s' "$candidate"
+        return
+      fi
+    done
+  fi
+  printf '%s' "$DEFAULT_PROTON"
+}
+
+case "$KIND" in
+  unifideck)
+    exec "$EXE" "$@"
+    ;;
+  romm)
+    exec flatpak run net.retrodeck.retrodeck "$@"
+    ;;
+  native)
+    exec "$EXE" "$@"
+    ;;
+  proton)
+    [ -x "$PROTON" ] || PROTON="$(resolve_proton)"
+    export STEAM_COMPAT_DATA_PATH="$COMPAT_DATA"
+    exec "$PROTON" waitforexitandrun "$EXE" "$@"
+    ;;
+  fgmod)
+    [ -x "$PROTON" ] || PROTON="$(resolve_proton)"
+    export STEAM_COMPAT_DATA_PATH="$COMPAT_DATA"
+    if [ -x "${HOME}/fgmod/fgmod" ]; then
+      exec "${HOME}/fgmod/fgmod" "$PROTON" waitforexitandrun "$EXE" "$@"
+    else
+      exec "$PROTON" waitforexitandrun "$EXE" "$@"
+    fi
+    ;;
+  *)
+    echo "sunshine-game-launch: 未知的 kind: $KIND" >&2
+    exit 2
+    ;;
+esac
